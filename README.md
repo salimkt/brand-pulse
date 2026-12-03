@@ -43,6 +43,8 @@ flowchart LR
 | **Approvals** | The agent can only **draft** posts. Approving one opens the platform's composer, pre-filled, in your live browser. You tap Post, or let the agent press it. |
 | **Data** | Upload a leads, accounts or listings CSV. It finds missing values, duplicates, invalid or typo emails (`gmial.com`), phone/date/number formats, URLs and capitalisation. Accept fixes one by one, then download or share the fixed CSV. |
 | **History** | Chats (Agent → *History*), past Insights reports and the approval queue are saved in **Postgres**. The agent's memory (LangGraph checkpoints) is saved there too, so a conversation continues after a server restart. |
+| **Accounts** | Optional sign-in. A signed-in user's keys, model choices and profile are saved **encrypted** (Fernet, `APP_SECRET`) in Postgres and work on any device. The API only ever returns the last 4 characters. Passwords are scrypt-hashed; sessions are random bearer tokens stored as SHA-256. |
+| **Resilient models** | Each request retries transient errors (503 overload, 429). It then tries other Gemini models (`GEMINI_FALLBACK_MODELS`), then a **free backup model** (Groq, OpenRouter `:free` or Cerebras). **List models** in Settings asks each provider which models your key can call. Replies show which model answered. |
 | **Settings** | Keys, model, profile. Keys are kept in the browser's **sessionStorage** (or localStorage if you tick *Remember*). |
 
 ## Safety design

@@ -314,4 +314,6 @@ class Agent:
         content = final.content if final else "I hit the step limit; ask me to continue."
         if isinstance(content, list):
             content = "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
-        return {"answer": content, "steps": steps, "mode": "llm"}
+        meta = getattr(final, "response_metadata", None) or {}
+        model = meta.get("model_name") or meta.get("model") or ""
+        return {"answer": content, "steps": steps, "mode": "llm", "model": model}

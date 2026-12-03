@@ -61,6 +61,23 @@ create table if not exists bp_posts (
   updated_at timestamptz not null default now()
 );
 create index if not exists bp_posts_ws on bp_posts (workspace, created_at desc);
+create table if not exists bp_users (
+  id text primary key,
+  username text not null unique,
+  password_hash text not null,
+  created_at timestamptz not null default now()
+);
+create table if not exists bp_sessions (
+  token_hash text primary key,
+  user_id text not null references bp_users(id) on delete cascade,
+  expires_at timestamptz not null,
+  created_at timestamptz not null default now()
+);
+create table if not exists bp_credentials (
+  user_id text primary key references bp_users(id) on delete cascade,
+  data bytea not null,
+  updated_at timestamptz not null default now()
+);
 """
 
 
@@ -79,9 +96,45 @@ class MemoryStore:
         self.messages: list[dict] = []
         self.reports: list[dict] = []
         self.posts: dict[str, dict] = {}
+        self.users: dict[str, dict] = {}       # id -> {id, username, password_hash}
+        self.sessions: dict[str, tuple] = {}   # token_hash -> (user_id, expires_at)
+        self.creds: dict[str, bytes] = {}      # user_id -> encrypted blob
 
     async def close(self):
         pass
+
+    # accounts
+    async def create_user(self, username: str, password_hash: str) -> dict:
+        if any(u["username"].lower() == username.lower() for u in self.users.values()):
+            raise ValueError("username already taken")
+        u = {"id": uuid.uuid4().hex[:16], "username": username, "password_hash": password_hash}
+        self.users[u["id"]] = u
+        return dict(u)
+
+    async def get_user_by_name(self, username: str) -> dict | None:
+        return next((dict(u) for u in self.users.values() if u["username"].lower() == username.lower()), None)
+
+    async def set_password(self, user_id: str, password_hash: str) -> None:
+        self.users[user_id]["password_hash"] = password_hash
+
+    async def add_session(self, token_hash: str, user_id: str, expires_at: float) -> None:
+        self.sessions[token_hash] = (user_id, expires_at)
+
+    async def session_user(self, token_hash: str) -> dict | None:
+        row = self.sessions.get(token_hash)
+        if not row or row[1] < time.time():
+            return None
+        u = self.users.get(row[0])
+        return {"id": u["id"], "username": u["username"]} if u else None
+
+    async def delete_session(self, token_hash: str) -> None:
+        self.sessions.pop(token_hash, None)
+
+    async def get_creds(self, user_id: str) -> bytes | None:
+        return self.creds.get(user_id)
+
+    async def set_creds(self, user_id: str, blob: bytes) -> None:
+        self.creds[user_id] = blob
 
     # contexts
     async def get_context(self, ws: str) -> str | None:
@@ -181,6 +234,48 @@ class PgStore(MemoryStore):
     async def _exec(self, sql: str, *args) -> int:
         async with self.pool.connection() as c:
             return (await c.execute(sql, args)).rowcount
+
+    # accounts
+    async def create_user(self, username, password_hash):
+        import psycopg
+
+        uid = uuid.uuid4().hex[:16]
+        if await self._one("select 1 from bp_users where lower(username) = lower(%s)", username):
+            raise ValueError("username already taken")
+        try:
+            await self._exec("insert into bp_users (id, username, password_hash) values (%s, %s, %s)",
+                             uid, username, password_hash)
+        except psycopg.errors.UniqueViolation:
+            raise ValueError("username already taken") from None
+        return {"id": uid, "username": username, "password_hash": password_hash}
+
+    async def get_user_by_name(self, username):
+        return await self._one("select id, username, password_hash from bp_users where lower(username) = lower(%s)",
+                               username)
+
+    async def set_password(self, user_id, password_hash):
+        await self._exec("update bp_users set password_hash = %s where id = %s", password_hash, user_id)
+
+    async def add_session(self, token_hash, user_id, expires_at):
+        await self._exec("""insert into bp_sessions (token_hash, user_id, expires_at) values (%s, %s, to_timestamp(%s));
+                            """, token_hash, user_id, expires_at)
+        await self._exec("delete from bp_sessions where expires_at < now()")
+
+    async def session_user(self, token_hash):
+        return await self._one("""select u.id, u.username from bp_sessions s join bp_users u on u.id = s.user_id
+                                  where s.token_hash = %s and s.expires_at > now()""", token_hash)
+
+    async def delete_session(self, token_hash):
+        await self._exec("delete from bp_sessions where token_hash = %s", token_hash)
+
+    async def get_creds(self, user_id):
+        row = await self._one("select data from bp_credentials where user_id = %s", user_id)
+        return bytes(row["data"]) if row else None
+
+    async def set_creds(self, user_id, blob):
+        await self._exec("""insert into bp_credentials (user_id, data) values (%s, %s)
+                            on conflict (user_id) do update set data = excluded.data, updated_at = now()""",
+                         user_id, blob)
 
     # contexts
     async def get_context(self, ws):

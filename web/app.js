@@ -5,8 +5,10 @@ const html = htm.bind(React.createElement);
 /* ------------------------------------------------------------------ storage
  * Secrets (Browserbase / LLM / Reddit keys) live in sessionStorage by default:
  * gone when the tab closes. "Remember on this device" moves them to
- * localStorage. Nothing is ever sent anywhere except as request headers.     */
-const SECRET_KEYS = ["bbKey", "llmKey", "redditCreds"];
+ * localStorage. Nothing is ever sent anywhere except as request headers.
+ * Signed-in users can instead keep keys in their account (encrypted
+ * server-side); then the browser only holds a session token.                  */
+const SECRET_KEYS = ["bbKey", "llmKey", "backupKey", "redditCreds"];
 const safe = (fn, fallback) => { try { return fn(); } catch { return fallback; } };
 const remember = () => safe(() => localStorage.getItem("bp.remember") === "1", false);
 function load(name, fallback = "") {
@@ -38,14 +40,20 @@ const qs = new URLSearchParams(location.search);
 function apiBase() {
   return (qs.get("api") || load("apiBase") || (window.BRAND_PULSE_API || "")).replace(/\/$/, "");
 }
-async function api(path, { method = "GET", body, form, raw } = {}) {
+async function api(path, { method = "GET", body, form, raw, headers: extra } = {}) {
   const headers = { "X-Client-Id": clientId() };
-  const bb = load("bbKey"), llm = load("llmKey"), rd = load("redditCreds");
+  const tok = load("token"), bb = load("bbKey"), llm = load("llmKey"), bk = load("backupKey"), rd = load("redditCreds");
+  if (tok) headers["Authorization"] = "Bearer " + tok;
   if (bb) headers["X-BB-API-Key"] = bb;
   if (llm) headers["X-LLM-API-Key"] = llm;
+  if (bk) headers["X-Backup-API-Key"] = bk;
   if (rd) headers["X-Reddit-Credentials"] = rd;
   if (body) headers["Content-Type"] = "application/json";
+  Object.assign(headers, extra || {});
   const res = await fetch(apiBase() + path, { method, headers, body: form || (body && JSON.stringify(body)) });
+  if (res.status === 401 && tok && !path.startsWith("/api/auth/login")) {
+    save("token", ""); window.dispatchEvent(new Event("bp-auth"));
+  }
   if (!res.ok) {
     let msg = res.statusText;
     try { const j = await res.json(); msg = j.detail || msg; } catch {}
@@ -108,8 +116,8 @@ function Sheet({ title, onClose, children }) {
 }
 
 /* ------------------------------------------------------------------ live browser */
-function LiveBrowser({ browser, setBrowser, notify, serverKey }) {
-  const hasKey = !!load("bbKey") || serverKey;
+function LiveBrowser({ browser, setBrowser, notify, serverKey, saved }) {
+  const hasKey = !!load("bbKey") || serverKey || !!saved?.bb_key;
   const [busy, setBusy] = useState(false);
   const [big, setBig] = useState(false);
   const start = async () => {
@@ -151,7 +159,7 @@ const QUICK = [
   ["Find jobs", "Search for remote senior backend engineer jobs posted this week and list the best 5 with links."],
   ["Product buzz", "Analyze social and news status of "],
 ];
-function AgentTab({ browser, setBrowser, notify, settings, serverKey }) {
+function AgentTab({ browser, setBrowser, notify, settings, serverKey, saved }) {
   const [msgs, setMsgs] = useState(() => safe(() => JSON.parse(sessionStorage.getItem("bp.chat") || "[]"), []));
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -187,8 +195,10 @@ function AgentTab({ browser, setBrowser, notify, settings, serverKey }) {
     setMsgs(m => [...m, { role: "user", text: message }]);
     try {
       const r = await api("/api/chat", { method: "POST", body: {
-        message, thread_id: thread, provider: settings.provider, model: settings.model || null, profile: load("profile") } });
-      setMsgs(m => [...m, { role: "agent", text: r.answer, steps: r.steps, mode: r.mode }]);
+        message, thread_id: thread, provider: settings.provider, model: settings.model || null,
+        backup_provider: settings.backupProvider || null, backup_model: settings.backupModel || null,
+        profile: load("token") ? null : load("profile") } });
+      setMsgs(m => [...m, { role: "agent", text: r.answer, steps: r.steps, mode: r.mode, model: r.model }]);
       if (r.browser) setBrowser(r.browser);
     } catch (e) {
       setMsgs(m => [...m, { role: "agent", text: "⚠️ " + e.message, error: true }]);
@@ -205,14 +215,17 @@ function AgentTab({ browser, setBrowser, notify, settings, serverKey }) {
   const quick = (q) => { if (q.endsWith(" ")) { setText(q); inputRef.current?.focus(); } else send(q); };
 
   return html`<section class="tab agent-tab">
-    <${LiveBrowser} browser=${browser} setBrowser=${setBrowser} notify=${notify} serverKey=${serverKey} />
+    <${LiveBrowser} browser=${browser} setBrowser=${setBrowser} notify=${notify} serverKey=${serverKey} saved=${saved} />
     <div class="chat" aria-live="polite">
       ${msgs.length === 0 && html`<div class="hello">
         <p><b>What should I do?</b> I control a real browser you can watch above.</p>
-        <p class="muted small">Mode: ${settings.provider === "offline" || !load("llmKey") ? "offline commands (add a Gemini key for free-form tasks)" : settings.provider}</p>
+        <p class="muted small">Mode: ${settings.provider === "offline" || !(load("llmKey") || saved?.llm_key || load("backupKey") || saved?.backup_key)
+          ? "offline commands (add a Gemini key, or a free backup model, for free-form tasks)"
+          : settings.provider + (settings.backupProvider ? " → backup " + settings.backupProvider : "")}</p>
       </div>`}
       ${msgs.map((m, i) => html`<div key=${i} class=${"msg " + m.role + (m.error ? " err" : "")}>
         ${m.role === "agent" ? html`<${Md} text=${m.text} />` : m.text}
+        ${m.model && html`<div class="muted small via">via ${m.model}</div>`}
         ${m.steps?.length > 0 && html`<details class="steps"><summary>${m.steps.length} step${m.steps.length > 1 ? "s" : ""}</summary>
           <ol>${m.steps.map((s, j) => html`<li key=${j}><code>${s.tool}</code> ${esc(JSON.stringify(s.args)).slice(0, 120)}</li>`)}</ol></details>`}
       </div>`)}
@@ -443,34 +456,151 @@ function PostCard({ p, busy, act }) {
 }
 
 /* ------------------------------------------------------------------ settings tab */
-function SettingsTab({ settings, setSettings, notify, serverInfo }) {
-  const [f, setF] = useState({ apiBase: load("apiBase"), bbKey: load("bbKey"), llmKey: load("llmKey"),
-    redditCreds: load("redditCreds"), profile: load("profile"), remember: remember() });
-  const set = (k) => (e) => setF({ ...f, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value });
-  const submit = (e) => {
-    e.preventDefault();
-    setRemember(f.remember);
-    for (const k of ["apiBase", "bbKey", "llmKey", "redditCreds", "profile"]) save(k, (f[k] || "").trim());
-    save("provider", settings.provider); save("model", settings.model);
-    notify("Saved");
+const BACKUPS = {
+  groq: { label: "Groq (free)", url: "https://console.groq.com/keys", ph: "gsk_…" },
+  openrouter: { label: "OpenRouter (free models)", url: "https://openrouter.ai/settings/keys", ph: "sk-or-…" },
+  cerebras: { label: "Cerebras", url: "https://cloud.cerebras.ai", ph: "csk-…" },
+};
+const secretProps = { type: "text", class: "secret", autocomplete: "off", autocapitalize: "off", spellcheck: false, "data-1p-ignore": true, "data-lpignore": "true" };
+
+function ModelField({ provider, value, onChange, keyHeader, typedKey, notify, label = "Model" }) {
+  const [list, setList] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const id = "models-" + provider;
+  const fetchModels = async () => {
+    setBusy(true);
+    try {
+      const r = await api("/api/models?provider=" + encodeURIComponent(provider),
+        { headers: typedKey ? { [keyHeader]: typedKey } : {} });
+      setList(r.models);
+      if (!r.models.length) notify("No models available for this key", true);
+      else if (!value || !r.models.some(m => m.id === value)) onChange(r.models.find(m => m.id === r.default)?.id || r.models[0].id);
+    } catch (e) { notify(e.message, true); }
+    setBusy(false);
   };
-  const forget = () => { for (const k of SECRET_KEYS) save(k, ""); setF({ ...f, bbKey: "", llmKey: "", redditCreds: "" }); notify("Keys removed from this device"); };
-  const secretProps = { type: "text", class: "secret", autocomplete: "off", autocapitalize: "off", spellcheck: false, "data-1p-ignore": true, "data-lpignore": "true" };
-  return html`<section class="tab"><form class="card" onSubmit=${submit} autocomplete="off">
-    <h2>Settings</h2>
-    <p class="muted small">Keys stay in this browser (${f.remember ? "remembered on this device" : "cleared when the tab closes"}) and are sent only as request headers. The server never stores them.</p>
-    <label>Browserbase API key <input ...${secretProps} name="bb-key" value=${f.bbKey} onInput=${set("bbKey")} placeholder="bb_live_…" /></label>
-    <label>LLM provider<select value=${settings.provider} onChange=${e => setSettings({ ...settings, provider: e.target.value })}>
+  useEffect(() => setList(null), [provider]);
+  return html`<label>${label} <span class="muted small">(blank = server default)</span>
+    <div class="inrow">
+      ${list && list.length ? html`<select value=${value || ""} onChange=${e => onChange(e.target.value)}>
+          <option value="">Server default</option>
+          ${list.map(m => html`<option key=${m.id} value=${m.id}>${m.id}${m.name && m.name !== m.id ? " — " + m.name : ""}</option>`)}</select>`
+        : html`<input value=${value || ""} onInput=${e => onChange(e.target.value)} placeholder="model id" autocomplete="off" spellcheck="false" />`}
+      <button type="button" class="chip" onClick=${fetchModels} disabled=${busy}>${busy ? "Loading…" : "List models"}</button>
+    </div></label>`;
+}
+
+function AccountCard({ user, setUser, serverInfo, notify }) {
+  const [u, setU] = useState(""); const [pw, setPw] = useState(""); const [busy, setBusy] = useState(false);
+  const go = async (kind) => {
+    if (!u || !pw) return notify("Enter a username and password", true);
+    setBusy(true);
+    try {
+      const r = await api("/api/auth/" + kind, { method: "POST", body: { username: u.trim(), password: pw } });
+      save("token", r.token); setPw("");
+      const me = await api("/api/auth/me"); setUser(me);
+      notify(kind === "login" ? "Signed in as " + r.user.username : "Account created");
+    } catch (e) { notify(e.message, true); }
+    setBusy(false);
+  };
+  const out = async () => { try { await api("/api/auth/logout", { method: "POST" }); } catch {} save("token", ""); setUser(null); notify("Signed out"); };
+  if (serverInfo && !serverInfo.accounts) return html`<div class="card small muted">Accounts need the history database, which is unavailable right now.</div>`;
+  if (user) return html`<div class="card"><div class="row" style=${{ marginTop: 0 }}>
+      <span>Signed in as <b>${user.user.username}</b></span><span class="grow"></span>
+      <button class="chip" onClick=${out}>Sign out</button></div>
+    <p class="muted small">Your keys and settings below are saved to your account, encrypted on the server, and usable from any device.</p></div>`;
+  return html`<form class="card" onSubmit=${e => { e.preventDefault(); go("login"); }}>
+    <h2>Account</h2>
+    <p class="muted small">Sign in to keep your keys, profile and history on every device. Or skip this and keep keys in this browser only.</p>
+    <label>Username <input value=${u} onInput=${e => setU(e.target.value)} autocomplete="username" autocapitalize="off" spellcheck="false" /></label>
+    <label>Password <input type="password" value=${pw} onInput=${e => setPw(e.target.value)} autocomplete="current-password" /></label>
+    <div class="row"><button class="primary" disabled=${busy}>Sign in</button>
+      ${serverInfo?.signup !== false && html`<button type="button" disabled=${busy} onClick=${() => go("register")}>Create account</button>`}</div>
+  </form>`;
+}
+
+function SettingsTab({ settings, setSettings, notify, serverInfo, user, setUser }) {
+  const signedIn = !!user;
+  const saved = user?.credentials || {};
+  const blank = { bbKey: "", llmKey: "", backupKey: "", redditCreds: "" };
+  const [f, setF] = useState(() => ({ ...(signedIn ? blank : { bbKey: load("bbKey"), llmKey: load("llmKey"),
+    backupKey: load("backupKey"), redditCreds: load("redditCreds") }),
+    profile: signedIn ? (saved.profile || "") : load("profile"), apiBase: load("apiBase"), remember: remember() }));
+  useEffect(() => {  // switching between account and device storage reloads the form
+    setF(signedIn ? { ...blank, profile: saved.profile || "", apiBase: load("apiBase"), remember: remember() }
+      : { bbKey: load("bbKey"), llmKey: load("llmKey"), backupKey: load("backupKey"), redditCreds: load("redditCreds"),
+          profile: load("profile"), apiBase: load("apiBase"), remember: remember() });
+  }, [signedIn, user?.user?.id]);
+  const set = (k) => (e) => setF({ ...f, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value });
+  const ph = (field, fallback) => signedIn && saved[field] ? "saved " + saved[field] + " — leave blank to keep" : fallback;
+  const submit = async (e) => {
+    e.preventDefault();
+    save("apiBase", (f.apiBase || "").trim());
+    if (signedIn) {
+      const body = { provider: settings.provider, model: settings.model || "", backup_provider: settings.backupProvider || "",
+        backup_model: settings.backupModel || "", profile: f.profile || "" };
+      for (const [k, sk] of [["bbKey", "bb_key"], ["llmKey", "llm_key"], ["backupKey", "backup_key"], ["redditCreds", "reddit_creds"]])
+        if ((f[k] || "").trim()) body[sk] = f[k].trim();
+      try {
+        const r = await api("/api/credentials", { method: "PUT", body });
+        setUser({ ...user, credentials: r.credentials }); setF({ ...f, ...blank });
+        for (const k of SECRET_KEYS) save(k, "");  // account is the source of truth now
+        notify("Saved to your account");
+      } catch (err) { notify(err.message, true); }
+      return;
+    }
+    setRemember(f.remember);
+    for (const k of ["bbKey", "llmKey", "backupKey", "redditCreds", "profile"]) save(k, (f[k] || "").trim());
+    notify("Saved on this device");
+  };
+  const forget = async () => {
+    if (signedIn) {
+      if (!confirm("Remove all saved keys from your account?")) return;
+      try {
+        const r = await api("/api/credentials", { method: "PUT", body: { bb_key: "", llm_key: "", backup_key: "", reddit_creds: "" } });
+        setUser({ ...user, credentials: r.credentials }); notify("Saved keys removed from your account");
+      } catch (err) { notify(err.message, true); }
+      return;
+    }
+    for (const k of SECRET_KEYS) save(k, ""); setF({ ...f, ...blank }); notify("Keys removed from this device");
+  };
+  const llmHeader = "X-LLM-API-Key", bkHeader = "X-Backup-API-Key";
+  const bk = BACKUPS[settings.backupProvider];
+  return html`<section class="tab">
+  <${AccountCard} user=${user} setUser=${setUser} serverInfo=${serverInfo} notify=${notify} />
+  <form class="card" onSubmit=${submit} autocomplete="off">
+    <h2>Keys & models</h2>
+    <p class="muted small">${signedIn ? "Saved encrypted in your account; the app never shows them again, only the last 4 characters."
+      : `Kept in this browser (${f.remember ? "remembered on this device" : "cleared when the tab closes"}), sent only as request headers.`}</p>
+    <label>Browserbase API key <input ...${secretProps} name="bb-key" value=${f.bbKey} onInput=${set("bbKey")} placeholder=${ph("bb_key", "bb_live_…")} /></label>
+
+    <h3>Main model</h3>
+    <label>Provider<select value=${settings.provider} onChange=${e => setSettings({ ...settings, provider: e.target.value, model: "" })}>
       <option value="gemini">Google Gemini</option><option value="claude">Anthropic Claude</option><option value="offline">Offline commands (no LLM)</option></select></label>
-    <label>${settings.provider === "claude" ? "Claude" : "Gemini"} API key <input ...${secretProps} name="llm-key" value=${f.llmKey} onInput=${set("llmKey")} placeholder=${settings.provider === "claude" ? "sk-ant-…" : "AIza…"} /></label>
-    <label>Model id <span class="muted small">(blank = server default)</span><input ...${secretProps} class="" name="model-id" value=${settings.model} onInput=${e => setSettings({ ...settings, model: e.target.value })} placeholder="e.g. gemini-3.7-flash" /></label>
-    <label>Reddit app credentials <span class="muted small">(optional, client_id:secret)</span><input ...${secretProps} name="reddit" value=${f.redditCreds} onInput=${set("redditCreds")} /></label>
+    ${settings.provider !== "offline" && html`<div>
+      <label>${settings.provider === "claude" ? "Claude" : "Gemini"} API key <input ...${secretProps} name="llm-key" value=${f.llmKey} onInput=${set("llmKey")} placeholder=${ph("llm_key", settings.provider === "claude" ? "sk-ant-…" : "AIza…")} /></label>
+      <${ModelField} provider=${settings.provider} value=${settings.model} onChange=${v => setSettings({ ...settings, model: v })}
+        keyHeader=${llmHeader} typedKey=${f.llmKey} notify=${notify} />
+      ${settings.provider === "gemini" && html`<p class="muted small">If the model is overloaded or the id is wrong, other Gemini models are tried automatically.</p>`}
+    </div>`}
+
+    <h3>Free backup model <span class="muted small">(used if the main model fails)</span></h3>
+    <label>Backup provider<select value=${settings.backupProvider || ""} onChange=${e => setSettings({ ...settings, backupProvider: e.target.value, backupModel: "" })}>
+      <option value="">None</option>${Object.entries(BACKUPS).map(([k, v]) => html`<option key=${k} value=${k}>${v.label}</option>`)}</select></label>
+    ${bk && html`<div>
+      <label>${bk.label.split(" ")[0]} API key <a class="small" href=${bk.url} target="_blank" rel="noopener">get a free key</a>
+        <input ...${secretProps} name="backup-key" value=${f.backupKey} onInput=${set("backupKey")} placeholder=${ph("backup_key", bk.ph)} /></label>
+      <${ModelField} provider=${settings.backupProvider} value=${settings.backupModel} onChange=${v => setSettings({ ...settings, backupModel: v })}
+        keyHeader=${bkHeader} typedKey=${f.backupKey} notify=${notify} label="Backup model" />
+    </div>`}
+
+    <h3>Other</h3>
+    <label>Reddit app credentials <span class="muted small">(optional, client_id:secret)</span><input ...${secretProps} name="reddit" value=${f.redditCreds} onInput=${set("redditCreds")} placeholder=${ph("reddit_creds", "")} /></label>
     <label>My profile <span class="muted small">(used to fill forms and job applications; no passwords)</span>
       <textarea rows="6" value=${f.profile} onInput=${set("profile")} placeholder=${"Name, email, phone, city, current role, years of experience, notice period, salary expectation, LinkedIn, portfolio…"}></textarea></label>
-    <label class="check"><input type="checkbox" checked=${f.remember} onChange=${set("remember")} /> Remember keys on this device</label>
+    ${!signedIn && html`<label class="check"><input type="checkbox" checked=${f.remember} onChange=${set("remember")} /> Remember keys on this device</label>`}
     <details><summary class="small">Advanced</summary>
       <label>API server URL <input value=${f.apiBase} onInput=${set("apiBase")} placeholder=${window.BRAND_PULSE_API || "same origin"} inputmode="url" /></label></details>
-    <div class="row"><button class="primary">Save</button><button type="button" class="ghost" onClick=${forget}>Forget keys</button></div>
+    <div class="row"><button class="primary">${signedIn ? "Save to account" : "Save"}</button><button type="button" class="ghost" onClick=${forget}>Forget keys</button></div>
   </form>
   <div class="card small">
     <b>History storage:</b> ${serverInfo ? (serverInfo.history === "postgres" ? "Postgres (chats, reports and posts are saved)" :
@@ -483,11 +613,24 @@ function SettingsTab({ settings, setSettings, notify, serverInfo }) {
 /* ------------------------------------------------------------------ app shell */
 const TABS = [["agent", "Agent"], ["insights", "Insights"], ["data", "Data"], ["approvals", "Approvals"], ["settings", "Settings"]];
 function App() {
-  const [tab, setTab] = useState(() => qs.get("tab") || (load("bbKey") || load("llmKey") ? "agent" : "settings"));
+  const [tab, setTab] = useState(() => qs.get("tab") || (load("token") || load("bbKey") || load("llmKey") ? "agent" : "settings"));
   const [browser, setBrowser] = useState({ running: false, live_url: null });
   const [toast, setToast] = useState(null);
-  const [settings, setSettingsRaw] = useState({ provider: load("provider") || "gemini", model: load("model") });
-  const setSettings = (s) => { setSettingsRaw(s); save("provider", s.provider); save("model", s.model); };
+  const [settings, setSettingsRaw] = useState({ provider: load("provider") || "gemini", model: load("model"),
+    backupProvider: load("backupProvider"), backupModel: load("backupModel") });
+  const setSettings = (s) => { setSettingsRaw(s); save("provider", s.provider); save("model", s.model);
+    save("backupProvider", s.backupProvider || ""); save("backupModel", s.backupModel || ""); };
+  const [user, setUserRaw] = useState(null);
+  const setUser = (u) => {
+    setUserRaw(u);
+    const c = u?.credentials;
+    if (c?.provider) setSettings({ provider: c.provider, model: c.model || "", backupProvider: c.backup_provider || "", backupModel: c.backup_model || "" });
+  };
+  useEffect(() => {
+    if (load("token")) api("/api/auth/me").then(setUser).catch(() => {});
+    const off = () => setUserRaw(null);
+    addEventListener("bp-auth", off); return () => removeEventListener("bp-auth", off);
+  }, []);
   const timer = useRef(null);
   const notify = (text, error = false) => { setToast({ text, error }); clearTimeout(timer.current); timer.current = setTimeout(() => setToast(null), 3500); };
   const [serverKey, setServerKey] = useState(false);
@@ -495,19 +638,20 @@ function App() {
   useEffect(() => {
     api("/api/config").then(c => {
       setServerKey(!!c.server_browser_key); setServerInfo(c);
-      if (load("bbKey") || c.server_browser_key) api("/api/browser").then(setBrowser).catch(() => {});
+      if (load("bbKey") || load("token") || c.server_browser_key) api("/api/browser").then(setBrowser).catch(() => {});
     }).catch(e => notify("Can't reach the API server: " + e.message, true));
   }, []);
   useEffect(() => { safe(() => history.replaceState(null, "", "?" + new URLSearchParams({ ...Object.fromEntries(qs), tab }))); }, [tab]);
   return html`<div class="app">
     <header class="top"><span class="logo">◉</span> Brand Pulse
+      ${user && html`<span class="muted small user-pill">${user.user.username}</span>`}
       ${browser.running && html`<button class="chip live-pill" onClick=${() => setTab("agent")}><span class="dot"></span>browser live</button>`}</header>
     <main>
-      <div hidden=${tab !== "agent"}><${AgentTab} browser=${browser} setBrowser=${setBrowser} notify=${notify} settings=${settings} serverKey=${serverKey} /></div>
+      <div hidden=${tab !== "agent"}><${AgentTab} browser=${browser} setBrowser=${setBrowser} notify=${notify} settings=${settings} serverKey=${serverKey} saved=${user?.credentials} /></div>
       <div hidden=${tab !== "insights"}><${InsightsTab} notify=${notify} goApprovals=${() => setTab("approvals")} /></div>
       <div hidden=${tab !== "data"}><${DataTab} notify=${notify} /></div>
       <div hidden=${tab !== "approvals"}><${ApprovalsTab} notify=${notify} setBrowser=${setBrowser} active=${tab === "approvals"} /></div>
-      <div hidden=${tab !== "settings"}><${SettingsTab} settings=${settings} setSettings=${setSettings} notify=${notify} serverInfo=${serverInfo} /></div>
+      <div hidden=${tab !== "settings"}><${SettingsTab} settings=${settings} setSettings=${setSettings} notify=${notify} serverInfo=${serverInfo} user=${user} setUser=${setUser} /></div>
     </main>
     <nav class="tabs">${TABS.map(([id, label]) => html`<button key=${id} class=${tab === id ? "on" : ""} aria-current=${tab === id ? "page" : null} onClick=${() => setTab(id)}>
       <${Icon} d=${ICONS[id]} /><span>${label}</span></button>`)}</nav>
