@@ -10,14 +10,10 @@ it after approval.
 
 from __future__ import annotations
 
-import json
-import os
 import time
 import uuid
-from pathlib import Path
 from urllib.parse import quote
 
-RUNTIME_DIR = Path(os.getenv("RUNTIME_DIR", Path(__file__).resolve().parent.parent / "data" / "runtime"))
 PLATFORMS = ("x", "linkedin", "reddit")
 NAMES = {"x": "X", "linkedin": "LinkedIn", "reddit": "Reddit"}
 LIMITS = {"x": 280, "linkedin": 3000, "reddit": 40000}
@@ -39,23 +35,18 @@ def compose_url(platform: str, text: str, title: str = "", subreddit: str = "") 
 
 
 class PostQueue:
-    """Small JSON-file store, keyed by workspace fingerprint."""
+    """Approval queue on top of the history store (Postgres or memory)."""
 
-    def __init__(self, path: Path | None = None):
-        self.path = path or RUNTIME_DIR / "posts.json"
+    def __init__(self, store=None):
+        from .db import MemoryStore
 
-    def _load(self) -> list[dict]:
-        return json.loads(self.path.read_text()) if self.path.exists() else []
+        self.store = store or MemoryStore()
 
-    def _save(self, items: list[dict]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(items, indent=2))
+    async def list(self, workspace: str) -> list[dict]:
+        return await self.store.list_posts(workspace)
 
-    def list(self, workspace: str) -> list[dict]:
-        return [p for p in self._load() if p["workspace"] == workspace][::-1]
-
-    def draft(self, workspace: str, platform: str, text: str, reason: str = "",
-              title: str = "", subreddit: str = "", source: str = "agent") -> dict:
+    async def draft(self, workspace: str, platform: str, text: str, reason: str = "",
+                    title: str = "", subreddit: str = "", source: str = "agent") -> dict:
         platform = platform.lower()
         if platform not in PLATFORMS:
             raise ValueError(f"platform must be one of {PLATFORMS}")
@@ -67,27 +58,22 @@ class PostQueue:
         item = {"id": uuid.uuid4().hex[:10], "workspace": workspace, "platform": platform,
                 "text": text, "title": title, "subreddit": subreddit, "reason": reason,
                 "source": source, "status": "pending", "created": time.time(), "history": []}
-        items = self._load()
-        items.append(item)
-        self._save(items)
+        await self.store.save_post(item)
         return item
 
-    def get(self, workspace: str, post_id: str) -> dict:
-        for p in self._load():
-            if p["id"] == post_id and p["workspace"] == workspace:
-                return p
-        raise KeyError(post_id)
+    async def get(self, workspace: str, post_id: str) -> dict:
+        p = await self.store.get_post(workspace, post_id)
+        if not p:
+            raise KeyError(post_id)
+        return p
 
-    def update(self, workspace: str, post_id: str, **changes) -> dict:
-        items = self._load()
-        for p in items:
-            if p["id"] == post_id and p["workspace"] == workspace:
-                note = changes.pop("note", None)
-                p.update(changes)
-                p["history"].append({"at": time.time(), "status": p["status"], "note": note})
-                self._save(items)
-                return p
-        raise KeyError(post_id)
+    async def update(self, workspace: str, post_id: str, **changes) -> dict:
+        p = await self.get(workspace, post_id)
+        note = changes.pop("note", None)
+        p.update(changes)
+        p["history"].append({"at": time.time(), "status": p["status"], "note": note})
+        await self.store.save_post(p)
+        return p
 
 
 async def publish(live, post: dict, auto_submit: bool = False) -> dict:

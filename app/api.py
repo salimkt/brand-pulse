@@ -8,6 +8,7 @@ Headers:
 
 from __future__ import annotations
 
+import logging
 import os
 import uuid
 from pathlib import Path
@@ -18,27 +19,63 @@ from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import datafix
+from contextlib import asynccontextmanager
+
+from . import datafix, db
 from .agent import Agent, product_report
 from .browser import BrowserError, BrowserPool, fingerprint, resolve_key
 from .files import FileStore
 from .llm import DEFAULT_MODELS, PROVIDERS, LLMChoice, MissingAPIKey, make_llm
 from .posts import PLATFORMS, PostQueue, publish
 
+log = logging.getLogger("brand_pulse")
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
-
-app = FastAPI(title="Brand Pulse API", version="0.1.0",
-              description="Mobile browser agent: remote browser, Gemini agent, analytics, approvals, data fixes.")
-app.add_middleware(CORSMiddleware,
-                   allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()],
-                   allow_methods=["*"], allow_headers=["*"])
 
 pool = BrowserPool()
 queue = PostQueue()
 files = FileStore()
 agent = Agent(pool, queue, files)
 datasets: dict[str, dict] = {}
+storage = {"kind": "memory", "problem": None}
 
+
+async def attach_store(store, problem=None):
+    """Point every component at one history store (+ matching checkpointer)."""
+    pool.store = queue.store = agent.store = store
+    agent.checkpointer = await db.make_checkpointer(store)
+    storage.update(kind=store.kind, problem=problem)
+
+
+async def reconnect_loop(every: int = 60):
+    """A free-tier database may be asleep at boot: keep trying, then switch over."""
+    import asyncio
+
+    while storage["problem"]:
+        await asyncio.sleep(every)
+        store, problem = await db.open_store()
+        if not problem:
+            await attach_store(store)
+            log.info("history database connected")
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    import asyncio
+
+    store, problem = await db.open_store()
+    await attach_store(store, problem)
+    task = asyncio.create_task(reconnect_loop()) if problem else None
+    yield
+    if task:
+        task.cancel()
+    await pool.store.close()
+
+
+app = FastAPI(title="Brand Pulse API", version="0.2.0", lifespan=lifespan,
+              description="Mobile browser agent: remote browser, Gemini agent, analytics, approvals, data fixes, history.")
+app.add_middleware(CORSMiddleware,
+                   allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()],
+                   allow_methods=["*"], allow_headers=["*"])
 
 def workspace(bb_key: str | None, client_id: str | None) -> str:
     if bb_key:
@@ -64,7 +101,8 @@ def health():
 @app.get("/api/config")
 def config():
     return {"providers": PROVIDERS, "default_models": DEFAULT_MODELS, "platforms": PLATFORMS,
-            "server_browser_key": bool(os.getenv("BROWSERBASE_API_KEY"))}
+            "server_browser_key": bool(os.getenv("BROWSERBASE_API_KEY")),
+            "history": storage["kind"], "history_problem": storage["problem"]}
 
 
 # ------------------------------------------------------------------ remote browser
@@ -100,14 +138,15 @@ class ChatIn(BaseModel):
 
 @app.post("/api/chat")
 async def chat(body: ChatIn, x_llm_api_key: str | None = Header(None),
-               x_bb_api_key: str | None = Header(None)):
+               x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
     try:
         llm = make_llm(LLMChoice(body.provider, body.model or None), x_llm_api_key)
     except (MissingAPIKey, ValueError) as e:
         raise HTTPException(400, str(e)) from None
     bb = x_bb_api_key or os.getenv("BROWSERBASE_API_KEY") or None
+    ws = workspace(x_bb_api_key, x_client_id)  # same rule as every other endpoint
     try:
-        out = await agent.chat(body.thread_id, body.message, llm, bb, body.profile)
+        out = await agent.chat(body.thread_id, body.message, llm, bb, body.profile, workspace=ws)
     except Exception as e:  # noqa: BLE001 - LLM/provider errors go back to the phone readably
         raise HTTPException(502, f"Agent error: {type(e).__name__}: {str(e)[:300]}") from None
     lb = pool.current(bb) if bb else None
@@ -123,9 +162,13 @@ class InsightsIn(BaseModel):
 
 
 @app.post("/api/insights")
-async def insights(body: InsightsIn, x_reddit_credentials: str | None = Header(None)):
-    return await product_report(body.product.strip(), [c.strip() for c in body.competitors if c.strip()],
-                                body.days, x_reddit_credentials)
+async def insights(body: InsightsIn, x_reddit_credentials: str | None = Header(None),
+                   x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
+    comps = [c.strip() for c in body.competitors if c.strip()]
+    report = await product_report(body.product.strip(), comps, body.days, x_reddit_credentials)
+    if x_bb_api_key or x_client_id:
+        report["report_id"] = await pool.store.add_report(workspace(x_bb_api_key, x_client_id), report, comps)
+    return report
 
 
 # ------------------------------------------------------------------ posts + approvals
@@ -143,14 +186,14 @@ class ApproveIn(BaseModel):
 
 
 @app.get("/api/posts")
-def list_posts(x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
-    return queue.list(workspace(x_bb_api_key, x_client_id))
+async def list_posts(x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
+    return await queue.list(workspace(x_bb_api_key, x_client_id))
 
 
 @app.post("/api/posts")
-def create_post(body: PostIn, x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
+async def create_post(body: PostIn, x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
     try:
-        return queue.draft(workspace(x_bb_api_key, x_client_id), body.platform, body.text, body.reason,
+        return await queue.draft(workspace(x_bb_api_key, x_client_id), body.platform, body.text, body.reason,
                            body.title, body.subreddit, source="user")
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
@@ -161,40 +204,77 @@ async def approve_post(post_id: str, body: ApproveIn, x_bb_api_key: str | None =
                        x_client_id: str | None = Header(None)):
     ws = workspace(x_bb_api_key, x_client_id)
     try:
-        post = queue.get(ws, post_id)
+        post = await queue.get(ws, post_id)
     except KeyError:
         raise HTTPException(404, "post not found") from None
     if post["status"] in ("published", "rejected"):
         raise HTTPException(409, f"post is already {post['status']}")
     if body.text:
-        post = queue.update(ws, post_id, text=body.text.strip(), status=post["status"], note="edited")
+        post = await queue.update(ws, post_id, text=body.text.strip(), status=post["status"], note="edited")
     key = bb_or_400(x_bb_api_key)
-    post = queue.update(ws, post_id, status="approved", note="approved on phone")
+    post = await queue.update(ws, post_id, status="approved", note="approved on phone")
     try:
         lb = await pool.get_or_start(key)
         async with lb.lock:
             result = await publish(lb, post, body.auto_submit)
     except BrowserError as e:
         raise HTTPException(502, str(e)) from None
-    post = queue.update(ws, post_id, status=result["status"], note=result["note"])
+    post = await queue.update(ws, post_id, status=result["status"], note=result["note"])
     return {"post": post, "live_url": lb.live_url, **result}
 
 
 @app.post("/api/posts/{post_id}/reject")
-def reject_post(post_id: str, x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
+async def reject_post(post_id: str, x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
     try:
-        return queue.update(workspace(x_bb_api_key, x_client_id), post_id, status="rejected", note="rejected")
+        return await queue.update(workspace(x_bb_api_key, x_client_id), post_id, status="rejected", note="rejected")
     except KeyError:
         raise HTTPException(404, "post not found") from None
 
 
 @app.post("/api/posts/{post_id}/published")
-def mark_published(post_id: str, x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
+async def mark_published(post_id: str, x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
     try:
-        return queue.update(workspace(x_bb_api_key, x_client_id), post_id, status="published",
+        return await queue.update(workspace(x_bb_api_key, x_client_id), post_id, status="published",
                             note="confirmed by user")
     except KeyError:
         raise HTTPException(404, "post not found") from None
+
+
+# ------------------------------------------------------------------ history
+@app.get("/api/history/threads")
+async def history_threads(x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
+    return await pool.store.list_threads(workspace(x_bb_api_key, x_client_id))
+
+
+@app.get("/api/history/threads/{thread_id}")
+async def history_thread(thread_id: str, x_bb_api_key: str | None = Header(None),
+                         x_client_id: str | None = Header(None)):
+    return await pool.store.get_thread(workspace(x_bb_api_key, x_client_id), thread_id)
+
+
+@app.delete("/api/history/threads/{thread_id}")
+async def delete_thread(thread_id: str, x_bb_api_key: str | None = Header(None),
+                        x_client_id: str | None = Header(None)):
+    ws = workspace(x_bb_api_key, x_client_id)
+    try:  # also forget the agent's working memory for this thread
+        await agent.checkpointer.adelete_thread(f"{ws}:{thread_id}")
+    except NotImplementedError:
+        pass
+    return {"deleted": await pool.store.delete_thread(ws, thread_id)}
+
+
+@app.get("/api/history/reports")
+async def history_reports(x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
+    return await pool.store.list_reports(workspace(x_bb_api_key, x_client_id))
+
+
+@app.get("/api/history/reports/{report_id}")
+async def history_report(report_id: str, x_bb_api_key: str | None = Header(None),
+                         x_client_id: str | None = Header(None)):
+    r = await pool.store.get_report(workspace(x_bb_api_key, x_client_id), report_id)
+    if r is None:
+        raise HTTPException(404, "report not found")
+    return {**r, "report_id": report_id}
 
 
 # ------------------------------------------------------------------ uploaded files
