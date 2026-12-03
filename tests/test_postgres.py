@@ -91,3 +91,31 @@ def test_agent_memory_survives_restart(url):
 
     assert asyncio.run(session("one")) == 2
     assert asyncio.run(session("two")) == 4  # previous turn was loaded from Postgres
+
+
+def test_pg_accounts_sessions_and_vault(url):
+    import time
+    from app import auth
+
+    async def go():
+        store, _ = await db.open_store(url)
+        try:
+            name = "u" + os.urandom(3).hex()
+            u = await store.create_user(name, auth.hash_password("pw123456"))
+            with pytest.raises(ValueError):
+                await store.create_user(name.upper(), "x")
+            assert (await store.get_user_by_name(name.upper()))["id"] == u["id"]
+            tok, th, exp = auth.new_token()
+            await store.add_session(th, u["id"], exp)
+            assert (await store.session_user(th))["username"] == name
+            await store.add_session("expired", u["id"], time.time() - 10)
+            assert await store.session_user("expired") is None
+            await store.set_creds(u["id"], b"blob1")
+            await store.set_creds(u["id"], b"blob2")
+            assert await store.get_creds(u["id"]) == b"blob2"
+            await store.delete_session(th)
+            assert await store.session_user(th) is None
+        finally:
+            await store.close()
+
+    asyncio.run(go())

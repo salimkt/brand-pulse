@@ -1,31 +1,40 @@
-"""FastAPI backend. Holds no secrets: the phone sends its own keys per request.
+"""FastAPI backend.
 
-Headers:
-  X-BB-API-Key   Browserbase key (remote browser)       - required for browser features
-  X-LLM-API-Key  Gemini / Claude key (agent reasoning)  - optional; offline mode without it
-  X-Client-Id    random id the app generates once       - scopes files/posts when no BB key
+Who is calling, and with which keys, is resolved once per request (``caller``):
+
+  Authorization: Bearer <token>   signed-in account -> its encrypted saved keys
+  X-BB-API-Key                    Browserbase key (overrides the saved one)
+  X-LLM-API-Key                   Gemini / Claude key (overrides the saved one)
+  X-Backup-API-Key                free backup model key (Groq / OpenRouter / Cerebras)
+  X-Reddit-Credentials            optional Reddit app "id:secret"
+  X-Client-Id                     random device id; scopes history when signed out
+
+History is scoped to the account when signed in, else to the Browserbase key
+fingerprint, else to the device id.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import uuid
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from contextlib import asynccontextmanager
-
-from . import datafix, db
+from . import auth, datafix, db
 from .agent import Agent, product_report
 from .browser import BrowserError, BrowserPool, fingerprint, resolve_key
 from .files import FileStore
-from .llm import DEFAULT_MODELS, PROVIDERS, LLMChoice, MissingAPIKey, make_llm
+from .llm import (BACKUP_PROVIDERS, DEFAULT_MODELS, PROVIDERS, LLMChoice, MissingAPIKey, describe_error,
+                  list_models, make_llm)
 from .posts import PLATFORMS, PostQueue, publish
 
 log = logging.getLogger("brand_pulse")
@@ -39,31 +48,31 @@ datasets: dict[str, dict] = {}
 storage = {"kind": "memory", "problem": None}
 
 
-async def attach_store(store, problem=None):
+def store():
+    return pool.store
+
+
+async def attach_store(st, problem=None):
     """Point every component at one history store (+ matching checkpointer)."""
-    pool.store = queue.store = agent.store = store
-    agent.checkpointer = await db.make_checkpointer(store)
-    storage.update(kind=store.kind, problem=problem)
+    pool.store = queue.store = agent.store = st
+    agent.checkpointer = await db.make_checkpointer(st)
+    storage.update(kind=st.kind, problem=problem)
 
 
 async def reconnect_loop(every: int = 60):
     """A free-tier database may be asleep at boot: keep trying, then switch over."""
-    import asyncio
-
     while storage["problem"]:
         await asyncio.sleep(every)
-        store, problem = await db.open_store()
+        st, problem = await db.open_store()
         if not problem:
-            await attach_store(store)
+            await attach_store(st)
             log.info("history database connected")
 
 
 @asynccontextmanager
 async def lifespan(_app):
-    import asyncio
-
-    store, problem = await db.open_store()
-    await attach_store(store, problem)
+    st, problem = await db.open_store()
+    await attach_store(st, problem)
     task = asyncio.create_task(reconnect_loop()) if problem else None
     yield
     if task:
@@ -71,25 +80,72 @@ async def lifespan(_app):
     await pool.store.close()
 
 
-app = FastAPI(title="Brand Pulse API", version="0.2.0", lifespan=lifespan,
-              description="Mobile browser agent: remote browser, Gemini agent, analytics, approvals, data fixes, history.")
+app = FastAPI(title="Brand Pulse API", version="0.3.0", lifespan=lifespan,
+              description="Mobile browser agent: accounts, remote browser, resilient LLM agent, analytics, "
+                          "approvals, data fixes, history.")
 app.add_middleware(CORSMiddleware,
                    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()],
                    allow_methods=["*"], allow_headers=["*"])
 
-def workspace(bb_key: str | None, client_id: str | None) -> str:
-    if bb_key:
-        return fingerprint(bb_key)
-    if client_id:
-        return "client:" + fingerprint(client_id)
-    raise HTTPException(400, "Missing X-BB-API-Key or X-Client-Id header")
+
+# ------------------------------------------------------------------ who is calling
+@dataclass
+class Caller:
+    user: dict | None = None
+    saved: dict = field(default_factory=dict)
+    bb_key: str | None = None
+    llm_key: str | None = None
+    backup_key: str | None = None
+    reddit: str | None = None
+    client_id: str | None = None
+
+    @property
+    def workspace(self) -> str:
+        if self.user:
+            return "user:" + self.user["id"]
+        if self.bb_key:
+            return fingerprint(self.bb_key)
+        if self.client_id:
+            return "client:" + fingerprint(self.client_id)
+        raise HTTPException(400, "Sign in, or send X-BB-API-Key / X-Client-Id")
+
+    def browser_key(self) -> str:
+        try:
+            return resolve_key(self.bb_key)
+        except BrowserError as e:
+            raise HTTPException(400, str(e)) from None
 
 
-def bb_or_400(bb_key: str | None) -> str:
-    try:
-        return resolve_key(bb_key)
-    except BrowserError as e:
-        raise HTTPException(400, str(e)) from None
+def _bearer(request: Request) -> str | None:
+    h = request.headers.get("authorization", "")
+    return h[7:].strip() if h.lower().startswith("bearer ") else None
+
+
+async def caller(request: Request) -> Caller:
+    h = request.headers
+    user, saved = None, {}
+    tok = _bearer(request)
+    if tok:
+        user = await store().session_user(auth.token_hash(tok))
+        if not user:
+            raise HTTPException(401, "Session expired - please sign in again")
+        try:
+            saved = auth.decrypt_creds(await store().get_creds(user["id"]))
+        except Exception as e:  # noqa: BLE001 - e.g. APP_SECRET rotated
+            log.warning("could not decrypt saved credentials: %s", type(e).__name__)
+            saved = {}
+    return Caller(user=user, saved=saved,
+                  bb_key=h.get("x-bb-api-key") or saved.get("bb_key"),
+                  llm_key=h.get("x-llm-api-key") or saved.get("llm_key"),
+                  backup_key=h.get("x-backup-api-key") or saved.get("backup_key"),
+                  reddit=h.get("x-reddit-credentials") or saved.get("reddit_creds"),
+                  client_id=h.get("x-client-id"))
+
+
+async def signed_in(c: Caller = Depends(caller)) -> Caller:
+    if not c.user:
+        raise HTTPException(401, "Sign in first")
+    return c
 
 
 # ------------------------------------------------------------------ meta
@@ -100,55 +156,159 @@ def health():
 
 @app.get("/api/config")
 def config():
-    return {"providers": PROVIDERS, "default_models": DEFAULT_MODELS, "platforms": PLATFORMS,
-            "server_browser_key": bool(os.getenv("BROWSERBASE_API_KEY")),
-            "history": storage["kind"], "history_problem": storage["problem"]}
+    return {"providers": PROVIDERS, "backup_providers": list(BACKUP_PROVIDERS), "default_models": DEFAULT_MODELS,
+            "platforms": PLATFORMS, "server_browser_key": bool(os.getenv("BROWSERBASE_API_KEY")),
+            "history": storage["kind"], "history_problem": storage["problem"],
+            "accounts": storage["kind"] == "postgres" or os.getenv("ALLOW_MEMORY_ACCOUNTS") == "1",
+            "signup": os.getenv("ALLOW_SIGNUP", "1") == "1", "vault": auth.vault_enabled()}
+
+
+# ------------------------------------------------------------------ accounts
+class Credentials(BaseModel):
+    username: str = Field(min_length=1, max_length=40)
+    password: str = Field(min_length=1, max_length=200)
+
+
+async def _issue(user: dict) -> dict:
+    tok, th, exp = auth.new_token()
+    await store().add_session(th, user["id"], exp)
+    return {"token": tok, "user": {"id": user["id"], "username": user["username"]}, "expires_at": exp}
+
+
+def _accounts_available():
+    if not config()["accounts"]:
+        raise HTTPException(503, "Accounts need the database, which is unavailable right now")
+
+
+@app.post("/api/auth/register")
+async def register(body: Credentials):
+    _accounts_available()
+    if os.getenv("ALLOW_SIGNUP", "1") != "1":
+        raise HTTPException(403, "Sign-up is closed on this server")
+    try:
+        auth.validate_new_account(body.username, body.password)
+        user = await store().create_user(body.username, auth.hash_password(body.password))
+    except (auth.AuthError, ValueError) as e:
+        raise HTTPException(400, str(e)) from None
+    return await _issue(user)
+
+
+@app.post("/api/auth/login")
+async def login(body: Credentials):
+    _accounts_available()
+    user = await store().get_user_by_name(body.username)
+    if not user or not auth.verify_password(body.password, user["password_hash"]):
+        await asyncio.sleep(0.5)  # blunt online guessing a little
+        raise HTTPException(401, "Wrong username or password")
+    return await _issue(user)
+
+
+@app.post("/api/auth/logout")
+async def logout(request: Request):
+    tok = _bearer(request)
+    if tok:
+        await store().delete_session(auth.token_hash(tok))
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+async def me(c: Caller = Depends(signed_in)):
+    return {"user": c.user, "credentials": auth.public_view(c.saved), "vault": auth.vault_enabled()}
+
+
+class CredsIn(BaseModel):
+    bb_key: str | None = None
+    llm_key: str | None = None
+    backup_key: str | None = None
+    reddit_creds: str | None = None
+    provider: str | None = None
+    model: str | None = None
+    backup_provider: str | None = None
+    backup_model: str | None = None
+    profile: str | None = Field(None, max_length=6000)
+
+
+@app.put("/api/credentials")
+async def save_credentials(body: CredsIn, c: Caller = Depends(signed_in)):
+    """Save keys/preferences for this account. Omitted = unchanged, "" = remove."""
+    merged = auth.merge_update(c.saved, {k: (v.strip() if isinstance(v, str) else v)
+                                         for k, v in body.model_dump().items()})
+    try:
+        await store().set_creds(c.user["id"], auth.encrypt_creds(merged))
+    except auth.AuthError as e:
+        raise HTTPException(503, str(e)) from None
+    return {"credentials": auth.public_view(merged)}
+
+
+# ------------------------------------------------------------------ models
+@app.get("/api/models")
+async def models(provider: str, c: Caller = Depends(caller)):
+    """Models the caller's key can use. Backup providers use the backup key."""
+    key = c.backup_key if provider in BACKUP_PROVIDERS else c.llm_key
+    if provider == "offline":
+        return {"provider": provider, "models": []}
+    if not key:
+        raise HTTPException(400, f"Add a {provider} API key first")
+    try:
+        return {"provider": provider, "default": DEFAULT_MODELS.get(provider), "models": await list_models(provider, key)}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"Could not list {provider} models: {describe_error(e)}") from None
 
 
 # ------------------------------------------------------------------ remote browser
 @app.post("/api/browser/start")
-async def browser_start(x_bb_api_key: str | None = Header(None)):
+async def browser_start(c: Caller = Depends(caller)):
     try:
-        lb = await pool.get_or_start(bb_or_400(x_bb_api_key))
+        lb = await pool.get_or_start(c.browser_key())
     except BrowserError as e:
         raise HTTPException(502, str(e)) from None
     return {"session_id": lb.session_id, "live_url": lb.live_url, "url": lb.page.url}
 
 
 @app.get("/api/browser")
-async def browser_status(x_bb_api_key: str | None = Header(None)):
-    lb = pool.current(bb_or_400(x_bb_api_key))
-    return {"running": bool(lb), "live_url": lb.live_url if lb else None,
-            "url": lb.page.url if lb else None}
+async def browser_status(c: Caller = Depends(caller)):
+    lb = pool.current(c.browser_key())
+    return {"running": bool(lb), "live_url": lb.live_url if lb else None, "url": lb.page.url if lb else None}
 
 
 @app.post("/api/browser/stop")
-async def browser_stop(x_bb_api_key: str | None = Header(None)):
-    return {"stopped": await pool.stop(bb_or_400(x_bb_api_key))}
+async def browser_stop(c: Caller = Depends(caller)):
+    return {"stopped": await pool.stop(c.browser_key())}
 
 
 # ------------------------------------------------------------------ agent chat
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     thread_id: str = "main"
-    provider: str = "gemini"
+    provider: str | None = None
     model: str | None = None
-    profile: str = Field("", max_length=6000)
+    backup_provider: str | None = None
+    backup_model: str | None = None
+    profile: str | None = Field(None, max_length=6000)
 
 
 @app.post("/api/chat")
-async def chat(body: ChatIn, x_llm_api_key: str | None = Header(None),
-               x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
+async def chat(body: ChatIn, c: Caller = Depends(caller)):
+    provider = body.provider or c.saved.get("provider") or "gemini"
+    model = body.model or (c.saved.get("model") if provider == c.saved.get("provider") else None)
+    bprov = body.backup_provider or c.saved.get("backup_provider")
+    bmodel = body.backup_model or (c.saved.get("backup_model") if bprov == c.saved.get("backup_provider") else None)
     try:
-        llm = make_llm(LLMChoice(body.provider, body.model or None), x_llm_api_key)
+        llm = make_llm(LLMChoice(provider, model or None), c.llm_key,
+                       LLMChoice(bprov, bmodel or None) if bprov in BACKUP_PROVIDERS else None, c.backup_key)
     except (MissingAPIKey, ValueError) as e:
         raise HTTPException(400, str(e)) from None
-    bb = x_bb_api_key or os.getenv("BROWSERBASE_API_KEY") or None
-    ws = workspace(x_bb_api_key, x_client_id)  # same rule as every other endpoint
+    bb = c.bb_key or os.getenv("BROWSERBASE_API_KEY") or None
+    ws = c.workspace
+    profile = body.profile if body.profile is not None else c.saved.get("profile", "")
     try:
-        out = await agent.chat(body.thread_id, body.message, llm, bb, body.profile, workspace=ws)
-    except Exception as e:  # noqa: BLE001 - LLM/provider errors go back to the phone readably
-        raise HTTPException(502, f"Agent error: {type(e).__name__}: {str(e)[:300]}") from None
+        out = await agent.chat(body.thread_id, body.message, llm, bb, profile, workspace=ws)
+    except Exception as e:  # noqa: BLE001 - every model in the chain failed
+        tried = ", ".join(llm.labels) if llm else provider
+        hint = "" if c.backup_key else " Add a free backup model (Groq/OpenRouter/Cerebras) in Settings."
+        raise HTTPException(502, f"All models failed ({tried}): {describe_error(e)}.{hint}") from None
     lb = pool.current(bb) if bb else None
     out["browser"] = {"running": bool(lb), "live_url": lb.live_url if lb else None}
     return out
@@ -162,12 +322,11 @@ class InsightsIn(BaseModel):
 
 
 @app.post("/api/insights")
-async def insights(body: InsightsIn, x_reddit_credentials: str | None = Header(None),
-                   x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
-    comps = [c.strip() for c in body.competitors if c.strip()]
-    report = await product_report(body.product.strip(), comps, body.days, x_reddit_credentials)
-    if x_bb_api_key or x_client_id:
-        report["report_id"] = await pool.store.add_report(workspace(x_bb_api_key, x_client_id), report, comps)
+async def insights(body: InsightsIn, c: Caller = Depends(caller)):
+    comps = [x.strip() for x in body.competitors if x.strip()]
+    report = await product_report(body.product.strip(), comps, body.days, c.reddit)
+    if c.user or c.bb_key or c.client_id:
+        report["report_id"] = await store().add_report(c.workspace, report, comps)
     return report
 
 
@@ -186,23 +345,22 @@ class ApproveIn(BaseModel):
 
 
 @app.get("/api/posts")
-async def list_posts(x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
-    return await queue.list(workspace(x_bb_api_key, x_client_id))
+async def list_posts(c: Caller = Depends(caller)):
+    return await queue.list(c.workspace)
 
 
 @app.post("/api/posts")
-async def create_post(body: PostIn, x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
+async def create_post(body: PostIn, c: Caller = Depends(caller)):
     try:
-        return await queue.draft(workspace(x_bb_api_key, x_client_id), body.platform, body.text, body.reason,
-                           body.title, body.subreddit, source="user")
+        return await queue.draft(c.workspace, body.platform, body.text, body.reason, body.title, body.subreddit,
+                                 source="user")
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
 
 
 @app.post("/api/posts/{post_id}/approve")
-async def approve_post(post_id: str, body: ApproveIn, x_bb_api_key: str | None = Header(None),
-                       x_client_id: str | None = Header(None)):
-    ws = workspace(x_bb_api_key, x_client_id)
+async def approve_post(post_id: str, body: ApproveIn, c: Caller = Depends(caller)):
+    ws = c.workspace
     try:
         post = await queue.get(ws, post_id)
     except KeyError:
@@ -211,7 +369,7 @@ async def approve_post(post_id: str, body: ApproveIn, x_bb_api_key: str | None =
         raise HTTPException(409, f"post is already {post['status']}")
     if body.text:
         post = await queue.update(ws, post_id, text=body.text.strip(), status=post["status"], note="edited")
-    key = bb_or_400(x_bb_api_key)
+    key = c.browser_key()
     post = await queue.update(ws, post_id, status="approved", note="approved on phone")
     try:
         lb = await pool.get_or_start(key)
@@ -224,54 +382,50 @@ async def approve_post(post_id: str, body: ApproveIn, x_bb_api_key: str | None =
 
 
 @app.post("/api/posts/{post_id}/reject")
-async def reject_post(post_id: str, x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
+async def reject_post(post_id: str, c: Caller = Depends(caller)):
     try:
-        return await queue.update(workspace(x_bb_api_key, x_client_id), post_id, status="rejected", note="rejected")
+        return await queue.update(c.workspace, post_id, status="rejected", note="rejected")
     except KeyError:
         raise HTTPException(404, "post not found") from None
 
 
 @app.post("/api/posts/{post_id}/published")
-async def mark_published(post_id: str, x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
+async def mark_published(post_id: str, c: Caller = Depends(caller)):
     try:
-        return await queue.update(workspace(x_bb_api_key, x_client_id), post_id, status="published",
-                            note="confirmed by user")
+        return await queue.update(c.workspace, post_id, status="published", note="confirmed by user")
     except KeyError:
         raise HTTPException(404, "post not found") from None
 
 
 # ------------------------------------------------------------------ history
 @app.get("/api/history/threads")
-async def history_threads(x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
-    return await pool.store.list_threads(workspace(x_bb_api_key, x_client_id))
+async def history_threads(c: Caller = Depends(caller)):
+    return await store().list_threads(c.workspace)
 
 
 @app.get("/api/history/threads/{thread_id}")
-async def history_thread(thread_id: str, x_bb_api_key: str | None = Header(None),
-                         x_client_id: str | None = Header(None)):
-    return await pool.store.get_thread(workspace(x_bb_api_key, x_client_id), thread_id)
+async def history_thread(thread_id: str, c: Caller = Depends(caller)):
+    return await store().get_thread(c.workspace, thread_id)
 
 
 @app.delete("/api/history/threads/{thread_id}")
-async def delete_thread(thread_id: str, x_bb_api_key: str | None = Header(None),
-                        x_client_id: str | None = Header(None)):
-    ws = workspace(x_bb_api_key, x_client_id)
+async def delete_thread(thread_id: str, c: Caller = Depends(caller)):
+    ws = c.workspace
     try:  # also forget the agent's working memory for this thread
         await agent.checkpointer.adelete_thread(f"{ws}:{thread_id}")
     except NotImplementedError:
         pass
-    return {"deleted": await pool.store.delete_thread(ws, thread_id)}
+    return {"deleted": await store().delete_thread(ws, thread_id)}
 
 
 @app.get("/api/history/reports")
-async def history_reports(x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
-    return await pool.store.list_reports(workspace(x_bb_api_key, x_client_id))
+async def history_reports(c: Caller = Depends(caller)):
+    return await store().list_reports(c.workspace)
 
 
 @app.get("/api/history/reports/{report_id}")
-async def history_report(report_id: str, x_bb_api_key: str | None = Header(None),
-                         x_client_id: str | None = Header(None)):
-    r = await pool.store.get_report(workspace(x_bb_api_key, x_client_id), report_id)
+async def history_report(report_id: str, c: Caller = Depends(caller)):
+    r = await store().get_report(c.workspace, report_id)
     if r is None:
         raise HTTPException(404, "report not found")
     return {**r, "report_id": report_id}
@@ -279,23 +433,21 @@ async def history_report(report_id: str, x_bb_api_key: str | None = Header(None)
 
 # ------------------------------------------------------------------ uploaded files
 @app.get("/api/files")
-def list_files(x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
-    return files.list(workspace(x_bb_api_key, x_client_id))
+def list_files(c: Caller = Depends(caller)):
+    return files.list(c.workspace)
 
 
 @app.post("/api/files")
-async def upload(file: UploadFile = File(...), x_bb_api_key: str | None = Header(None),
-                 x_client_id: str | None = Header(None)):
+async def upload(file: UploadFile = File(...), c: Caller = Depends(caller)):
     try:
-        return files.put(workspace(x_bb_api_key, x_client_id), file.filename or "upload",
-                         await file.read(), file.content_type or "")
+        return files.put(c.workspace, file.filename or "upload", await file.read(), file.content_type or "")
     except ValueError as e:
         raise HTTPException(400, str(e)) from None
 
 
 @app.delete("/api/files/{name}")
-def delete_file(name: str, x_bb_api_key: str | None = Header(None), x_client_id: str | None = Header(None)):
-    return {"deleted": files.delete(workspace(x_bb_api_key, x_client_id), name)}
+def delete_file(name: str, c: Caller = Depends(caller)):
+    return {"deleted": files.delete(c.workspace, name)}
 
 
 # ------------------------------------------------------------------ data fixing
