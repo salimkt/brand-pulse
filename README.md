@@ -4,6 +4,9 @@
 
 ![CI](https://github.com/salimkt/brand-pulse/actions/workflows/ci.yml/badge.svg)
 
+- **Live app:** https://salimkt.github.io/brand-pulse/ (open it on your phone; *Add to Home Screen* installs it). Bring your own Browserbase and Gemini keys in Settings.
+- **API:** https://brand-pulse-api-lqys.onrender.com/docs (Render free tier: the first request after it has been idle takes about 50 s)
+
 - **Stack:** React 18 (no build step, PWA) · FastAPI · LangGraph agent · Gemini (or Claude) · Browserbase + Playwright over CDP · pytest · GitHub Actions
 - **Runs on:** any phone browser (Android or iOS) and can be installed to the home screen. You don't need a native app.
 
@@ -89,7 +92,7 @@ Free Postgres hosts that need no card:
 ## Deploy (free)
 
 - **API on Render:** New → Blueprint → this repo, which uses [`render.yaml`](render.yaml). Don't set any keys on the server. The free tier sleeps after 15 minutes, so the first request takes about 50 s.
-- **Frontend on GitHub Pages:** set Settings → Pages → Source to *GitHub Actions*. [`pages.yml`](.github/workflows/pages.yml) writes `config.js` to point at `https://brand-pulse-api.onrender.com`; to point it elsewhere, set the repo variable `BRAND_PULSE_API`.
+- **Frontend on GitHub Pages:** set Settings → Pages → Source to *GitHub Actions*. [`pages.yml`](.github/workflows/pages.yml) writes `config.js` from the repo variable `BRAND_PULSE_API` (the Render URL). Render may add a suffix to the service name, so copy the exact URL from the dashboard.
 - **Browser:** the Browserbase free plan gives limited browser minutes. Press **Stop** in the live view when you're done.
 
 ## Tests
