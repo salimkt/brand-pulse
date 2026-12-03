@@ -1,0 +1,12 @@
+langgraph==1.2.25
+langchain-core==1.8.5
+langchain-google-genai==4.5.4
+langchain-anthropic==1.7.13
+fastapi==0.165.0
+uvicorn==0.55.0
+pydantic==2.14.4
+httpx==0.29.0
+python-multipart==0.0.34
+playwright==1.65.3
+pytest==9.2.0
+pypdf==7.2.0
