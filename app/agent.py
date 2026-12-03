@@ -162,7 +162,7 @@ def make_tools(pool: BrowserPool, bb_key: str | None, queue: PostQueue, workspac
         """Latest news articles about a topic from Google News (no browser needed)."""
         mentions, status = await sources.collect(query, days, ["news"])
         return _short({"status": status, "articles": [{k: m[k] for k in ("title", "url", "author", "published")}
-                                                       for m in mentions[:15]]})
+                                                       for m in mentions[:12]]}, 9000)
 
     @tool
     async def analyze_product(product: str, competitors: list[str] | None = None, days: int = 30) -> str:
@@ -170,9 +170,9 @@ def make_tools(pool: BrowserPool, bb_key: str | None, queue: PostQueue, workspac
         return _short(compact_report(await product_report(product, competitors or [], days)), 6000)
 
     @tool
-    def draft_post(platform: str, text: str, reason: str, title: str = "", subreddit: str = "") -> str:
+    async def draft_post(platform: str, text: str, reason: str, title: str = "", subreddit: str = "") -> str:
         """Draft a post (platform: x, linkedin or reddit) into the human approval queue. Does NOT publish."""
-        item = queue.draft(workspace, platform, text, reason, title, subreddit, source="agent")
+        item = await queue.draft(workspace, platform, text, reason, title, subreddit, source="agent")
         return _short({"queued_for_approval": item["id"], "platform": item["platform"]})
 
     return [open_url, web_search, read_page, click, type_text, scroll, go_back, form_fields,
@@ -257,8 +257,8 @@ async def run_offline(text: str, tools) -> tuple[str, list[dict]]:
 def format_offline(name: str, raw: str) -> str:
     try:
         data = json.loads(raw)
-    except ValueError:
-        return raw
+    except ValueError:  # truncated or plain text: show a readable excerpt, never raw JSON soup
+        return "Done. " + re.sub(r'[{}\[\]"]', " ", raw)[:500]
     if name == "search_news":
         arts = data["articles"]
         return "**Latest news**\n" + "\n".join(f"- [{a['title']}]({a['url']})" for a in arts[:10]) if arts else "No recent news found."
@@ -279,18 +279,30 @@ def format_offline(name: str, raw: str) -> str:
 
 
 class Agent:
-    """Holds conversation memory across requests; tools are rebuilt per request."""
+    """Runs the graph per request. Conversation memory = LangGraph checkpointer
+    (Postgres when configured); readable chat history = the history store."""
 
-    def __init__(self, pool: BrowserPool, queue: PostQueue, files=None):
+    def __init__(self, pool: BrowserPool, queue: PostQueue, files=None, store=None, checkpointer=None):
+        from .db import MemoryStore
+
         self.pool, self.queue, self.files = pool, queue, files
-        self.checkpointer = InMemorySaver()
+        self.store = store or MemoryStore()
+        self.checkpointer = checkpointer or InMemorySaver()
 
-    async def chat(self, thread_id: str, text: str, llm, bb_key: str | None, profile: str = "") -> dict:
-        workspace = fingerprint(bb_key) if bb_key else "no-browser"
+    async def chat(self, thread_id: str, text: str, llm, bb_key: str | None, profile: str = "",
+                   workspace: str | None = None) -> dict:
+        workspace = workspace or (fingerprint(bb_key) if bb_key else "no-browser")
+        await self.store.add_message(workspace, thread_id, "user", text)
         tools = make_tools(self.pool, bb_key, self.queue, workspace, self.files)
         if llm is None:
             answer, steps = await run_offline(text, tools)
-            return {"answer": answer, "steps": steps, "mode": "offline"}
+            out = {"answer": answer, "steps": steps, "mode": "offline"}
+        else:
+            out = await self._run_llm(workspace, thread_id, text, llm, tools, profile)
+        await self.store.add_message(workspace, thread_id, "agent", out["answer"], out["steps"], out["mode"])
+        return out
+
+    async def _run_llm(self, workspace, thread_id, text, llm, tools, profile) -> dict:
         graph = build_graph(llm, tools, self.checkpointer, profile)
         cfg = {"configurable": {"thread_id": f"{workspace}:{thread_id}"}, "recursion_limit": 2 * MAX_STEPS + 4}
         before = len((await graph.aget_state(cfg)).values.get("messages", []))

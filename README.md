@@ -39,6 +39,7 @@ flowchart LR
 | **Insights** | Product "buzz" over 7–90 days: mentions, sentiment, weekly trend, share of voice against competitors, top mentions, and **gaps**. Gaps are channels with no presence or unanswered negative threads, each with a suggested post. |
 | **Approvals** | The agent can only **draft** posts. Approving one opens the platform's composer, pre-filled, in your live browser. You tap Post, or let the agent press it. |
 | **Data** | Upload a leads, accounts or listings CSV. It finds missing values, duplicates, invalid or typo emails (`gmial.com`), phone/date/number formats, URLs and capitalisation. Accept fixes one by one, then download or share the fixed CSV. |
+| **History** | Chats (Agent → *History*), past Insights reports and the approval queue are saved in **Postgres**. The agent's memory (LangGraph checkpoints) is saved there too, so a conversation continues after a server restart. |
 | **Settings** | Keys, model, profile. Keys are kept in the browser's **sessionStorage** (or localStorage if you tick *Remember*). |
 
 ## Safety design
@@ -73,6 +74,18 @@ Optional sources:
 - **Reddit:** a free "script" app's `client_id:secret` in Settings. Reddit blocks anonymous API calls.
 - **YouTube:** set `YOUTUBE_API_KEY` on the server.
 
+## History database
+
+Set `DATABASE_URL` to any Postgres database. Tables (`bp_*`) and LangGraph checkpoint tables are created on startup. Without a database, or while it's asleep, the app runs on in-memory history. It retries every minute and switches over once the database answers, and Settings shows which storage is in use. Only key **fingerprints** are stored, never the keys themselves.
+
+Free Postgres hosts that need no card:
+
+| Provider | Free tier | Catch |
+|---|---|---|
+| **Neon** (recommended) | Free with no time limit; about 0.5–1 GB per project | Scales to zero and wakes in about a second, automatically. Compute pauses if you hit the monthly limits. |
+| Supabase | 500 MB, 2 projects | Pauses after 1 week of inactivity, and you restore it by hand |
+| Aiven | 1 CPU, 1 GB RAM, 1 GB storage | Powered off when inactive, and you power it on again by hand |
+
 ## Deploy (free)
 
 - **API on Render:** New → Blueprint → this repo, which uses [`render.yaml`](render.yaml). Don't set any keys on the server. The free tier sleeps after 15 minutes, so the first request takes about 50 s.
@@ -82,7 +95,8 @@ Optional sources:
 ## Tests
 
 ```bash
-make test   # 21 tests: analytics, data fixes, approvals, key handling, submit gate, agent loop, API
+make test   # 25 tests: analytics, data fixes, approvals, key handling, submit gate, agent loop, API, history
+# Postgres tests use TEST_DATABASE_URL, or an embedded server: pip install -r requirements-dev.txt
 ```
 
 ## Project layout
@@ -98,6 +112,7 @@ app/
   datafix.py    CSV checks and fixes
   files.py      in-memory uploads (PDF/DOCX/EML/MBOX text extraction)
   llm.py        Gemini / Claude / offline switch
+  db.py         history store (Postgres or memory) + LangGraph Postgres checkpointer
 web/            React PWA (index.html, app.js, style.css, manifest, service worker)
 ```
 

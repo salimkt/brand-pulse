@@ -88,6 +88,25 @@ const ICONS = {
   settings: "M12 15a3 3 0 100-6 3 3 0 000 6z M19.4 15a1.7 1.7 0 00.3 1.8l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.8-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.8.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.8 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.8l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.8.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.8-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.8V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z",
 };
 
+function ago(ts) {
+  const s = Math.max(0, Date.now() / 1000 - ts);
+  if (s < 60) return "just now";
+  if (s < 3600) return Math.floor(s / 60) + " min ago";
+  if (s < 86400) return Math.floor(s / 3600) + " h ago";
+  return new Date(ts * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+function Sheet({ title, onClose, children }) {
+  useEffect(() => {
+    const k = e => e.key === "Escape" && onClose();
+    addEventListener("keydown", k); return () => removeEventListener("keydown", k);
+  }, []);
+  return html`<div class="sheet-bg" onClick=${onClose}>
+    <div class="sheet" role="dialog" aria-modal="true" aria-label=${title} onClick=${e => e.stopPropagation()}>
+      <div class="sheet-head"><b>${title}</b><span class="grow"></span><button class="chip" onClick=${onClose}>Close</button></div>
+      <div class="sheet-body">${children}</div>
+    </div></div>`;
+}
+
 /* ------------------------------------------------------------------ live browser */
 function LiveBrowser({ browser, setBrowser, notify, serverKey }) {
   const hasKey = !!load("bbKey") || serverKey;
@@ -138,6 +157,26 @@ function AgentTab({ browser, setBrowser, notify, settings, serverKey }) {
   const [busy, setBusy] = useState(false);
   const [thread, setThread] = useState(() => load("thread") || "t" + Date.now());
   const endRef = useRef(null), fileRef = useRef(null), inputRef = useRef(null);
+  const [threads, setThreads] = useState(null);
+  const openHistory = async () => {
+    setThreads([]);
+    try { setThreads(await api("/api/history/threads")); } catch (e) { notify(e.message, true); setThreads(null); }
+  };
+  const openThread = async (id) => {
+    try {
+      const rows = await api("/api/history/threads/" + encodeURIComponent(id));
+      setMsgs(rows.map(r => ({ role: r.role, text: r.text, steps: r.steps, mode: r.mode })));
+      setThread(id); setThreads(null);
+    } catch (e) { notify(e.message, true); }
+  };
+  const deleteThread = async (id) => {
+    if (!confirm("Delete this conversation from history?")) return;
+    try {
+      await api("/api/history/threads/" + encodeURIComponent(id), { method: "DELETE" });
+      setThreads(t => t.filter(x => x.thread_id !== id));
+      if (id === thread) { setMsgs([]); setThread("t" + Date.now()); }
+    } catch (e) { notify(e.message, true); }
+  };
   useEffect(() => { safe(() => sessionStorage.setItem("bp.chat", JSON.stringify(msgs.slice(-60)))); endRef.current?.scrollIntoView({ behavior: "smooth" }); }, [msgs]);
   useEffect(() => save("thread", thread), [thread]);
 
@@ -181,7 +220,15 @@ function AgentTab({ browser, setBrowser, notify, settings, serverKey }) {
       <div ref=${endRef}></div>
     </div>
     <div class="quick">${QUICK.map(([l, q]) => html`<button key=${l} class="chip" onClick=${() => quick(q)} disabled=${busy}>${l}</button>`)}
-      <button class="chip" onClick=${() => { setMsgs([]); setThread("t" + Date.now()); }}>New chat</button></div>
+      <button class="chip" onClick=${() => { setMsgs([]); setThread("t" + Date.now()); }}>New chat</button>
+      <button class="chip" onClick=${openHistory}>History</button></div>
+    ${threads && html`<${Sheet} title="Chat history" onClose=${() => setThreads(null)}>
+      ${threads.length === 0 ? html`<p class="muted">No saved conversations yet.</p>` : html`<ul class="list">
+        ${threads.map(t => html`<li key=${t.thread_id} class="hist">
+          <button class="linkish" onClick=${() => openThread(t.thread_id)}>
+            <span>${t.title}</span><span class="muted small">${t.messages} messages · ${ago(t.updated_at)}${t.thread_id === thread ? " · current" : ""}</span></button>
+          <button class="chip" aria-label="Delete conversation" onClick=${() => deleteThread(t.thread_id)}>✕</button></li>`)}</ul>`}
+    <//>`}
     <form class="composer" onSubmit=${e => { e.preventDefault(); send(); }}>
       <button type="button" class="iconbtn" aria-label="Attach a file (CV, email export)" onClick=${() => fileRef.current.click()}>＋</button>
       <input type="file" ref=${fileRef} hidden accept=".pdf,.docx,.txt,.md,.csv,.eml,.mbox,.json" onChange=${upload} />
@@ -209,12 +256,22 @@ function InsightsTab({ notify, goApprovals }) {
   const [days, setDays] = useState(30);
   const [rep, setRep] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [past, setPast] = useState([]);
+  const loadPast = () => api("/api/history/reports").then(setPast).catch(() => {});
+  useEffect(() => { loadPast(); }, []);
+  const openPast = async (r) => {
+    try {
+      setRep(await api("/api/history/reports/" + r.id));
+      setProduct(r.product); setComps((r.competitors || []).join(", ")); setDays(r.days);
+      scrollTo({ top: 0, behavior: "smooth" });
+    } catch (e) { notify(e.message, true); }
+  };
   const run = async (e) => {
     e?.preventDefault();
     if (product.trim().length < 2) return;
     save("product", product); save("competitors", comps);
     setBusy(true);
-    try { setRep(await api("/api/insights", { method: "POST", body: { product, competitors: comps.split(",").map(s => s.trim()).filter(Boolean), days } })); }
+    try { setRep(await api("/api/insights", { method: "POST", body: { product, competitors: comps.split(",").map(s => s.trim()).filter(Boolean), days } })); loadPast(); }
     catch (e) { notify(e.message, true); }
     setBusy(false);
   };
@@ -236,7 +293,13 @@ function InsightsTab({ notify, goApprovals }) {
         <button class="primary" disabled=${busy}>${busy ? "Analysing…" : "Analyse"}</button>
       </div>
     </form>
+    ${past.length > 0 && html`<details class="card"><summary><b>Past reports</b> <span class="muted">(${past.length})</span></summary>
+      <ul class="list">${past.map(r => html`<li key=${r.id} class="hist"><button class="linkish" onClick=${() => openPast(r)}>
+        <span>${r.product}${r.competitors?.length ? " vs " + r.competitors.join(", ") : ""}</span>
+        <span class="muted small">${r.totals.mentions} mentions · net ${r.totals.net_sentiment > 0 ? "+" : ""}${r.totals.net_sentiment} · ${r.days}d · ${ago(r.created_at)}</span></button></li>`)}</ul>
+    </details>`}
     ${rep && html`<div>
+      ${rep.generated_at && html`<p class="muted small center">Report from ${new Date(rep.generated_at).toLocaleString()}</p>`}
       <div class="kpis">
         <div class="kpi"><div class="k">Mentions</div><div class="v">${t.mentions}</div></div>
         <div class="kpi"><div class="k">Net sentiment</div><div class=${"v " + (t.net_sentiment > 0.1 ? "pos" : t.net_sentiment < -0.1 ? "neg" : "")}>${t.net_sentiment > 0 ? "+" : ""}${t.net_sentiment}</div></div>
@@ -380,7 +443,7 @@ function PostCard({ p, busy, act }) {
 }
 
 /* ------------------------------------------------------------------ settings tab */
-function SettingsTab({ settings, setSettings, notify }) {
+function SettingsTab({ settings, setSettings, notify, serverInfo }) {
   const [f, setF] = useState({ apiBase: load("apiBase"), bbKey: load("bbKey"), llmKey: load("llmKey"),
     redditCreds: load("redditCreds"), profile: load("profile"), remember: remember() });
   const set = (k) => (e) => setF({ ...f, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value });
@@ -409,6 +472,10 @@ function SettingsTab({ settings, setSettings, notify }) {
       <label>API server URL <input value=${f.apiBase} onInput=${set("apiBase")} placeholder=${window.BRAND_PULSE_API || "same origin"} inputmode="url" /></label></details>
     <div class="row"><button class="primary">Save</button><button type="button" class="ghost" onClick=${forget}>Forget keys</button></div>
   </form>
+  <div class="card small">
+    <b>History storage:</b> ${serverInfo ? (serverInfo.history === "postgres" ? "Postgres (chats, reports and posts are saved)" :
+      serverInfo.history_problem ? html`<span class="neg">database unavailable, using temporary memory</span>` : "temporary memory (no database configured)") : "…"}
+  </div>
   <p class="muted small center">Brand Pulse · <a href="https://github.com/salimkt/brand-pulse" target="_blank" rel="noopener">source</a></p>
   </section>`;
 }
@@ -424,9 +491,10 @@ function App() {
   const timer = useRef(null);
   const notify = (text, error = false) => { setToast({ text, error }); clearTimeout(timer.current); timer.current = setTimeout(() => setToast(null), 3500); };
   const [serverKey, setServerKey] = useState(false);
+  const [serverInfo, setServerInfo] = useState(null);
   useEffect(() => {
     api("/api/config").then(c => {
-      setServerKey(!!c.server_browser_key);
+      setServerKey(!!c.server_browser_key); setServerInfo(c);
       if (load("bbKey") || c.server_browser_key) api("/api/browser").then(setBrowser).catch(() => {});
     }).catch(e => notify("Can't reach the API server: " + e.message, true));
   }, []);
@@ -439,7 +507,7 @@ function App() {
       <div hidden=${tab !== "insights"}><${InsightsTab} notify=${notify} goApprovals=${() => setTab("approvals")} /></div>
       <div hidden=${tab !== "data"}><${DataTab} notify=${notify} /></div>
       <div hidden=${tab !== "approvals"}><${ApprovalsTab} notify=${notify} setBrowser=${setBrowser} active=${tab === "approvals"} /></div>
-      <div hidden=${tab !== "settings"}><${SettingsTab} settings=${settings} setSettings=${setSettings} notify=${notify} /></div>
+      <div hidden=${tab !== "settings"}><${SettingsTab} settings=${settings} setSettings=${setSettings} notify=${notify} serverInfo=${serverInfo} /></div>
     </main>
     <nav class="tabs">${TABS.map(([id, label]) => html`<button key=${id} class=${tab === id ? "on" : ""} aria-current=${tab === id ? "page" : null} onClick=${() => setTab(id)}>
       <${Icon} d=${ICONS[id]} /><span>${label}</span></button>`)}</nav>

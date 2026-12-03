@@ -90,13 +90,17 @@ def test_compose_urls_are_encoded():
         compose_url("myspace", "x")
 
 
-def test_post_queue_scoped_by_workspace(tmp_path):
-    q = PostQueue(tmp_path / "p.json")
-    p = q.draft("ws1", "x", "hello")
-    assert q.list("ws2") == [] and q.list("ws1")[0]["status"] == "pending"
-    with pytest.raises(ValueError):
-        q.draft("ws1", "x", "y" * 300)  # over X's limit
-    assert q.update("ws1", p["id"], status="rejected", note="no")["status"] == "rejected"
+def test_post_queue_scoped_by_workspace():
+    async def go():
+        q = PostQueue()
+        p = await q.draft("ws1", "x", "hello")
+        assert await q.list("ws2") == [] and (await q.list("ws1"))[0]["status"] == "pending"
+        with pytest.raises(ValueError):
+            await q.draft("ws1", "x", "y" * 300)  # over X's limit
+        assert (await q.update("ws1", p["id"], status="rejected", note="no"))["status"] == "rejected"
+        with pytest.raises(KeyError):
+            await q.get("ws2", p["id"])
+    asyncio.run(go())
 
 
 # ---------------------------------------------------------------- keys + files
@@ -192,3 +196,7 @@ def test_llm_agent_loop_calls_tools_and_keeps_memory():
     assert out["answer"] == "Opened the jobs page." and pool.live.calls == [("open", "https://jobs.example")]
     out2 = asyncio.run(agent.chat("t1", "thanks", llm, "bb_test"))
     assert out2["answer"] == "Still here." and out2["steps"] == []
+    ws = __import__("app.browser", fromlist=["x"]).fingerprint("bb_test")
+    hist = asyncio.run(agent.store.get_thread(ws, "t1"))
+    assert [h["role"] for h in hist] == ["user", "agent", "user", "agent"]
+    assert hist[1]["steps"][0]["tool"] == "open_url"

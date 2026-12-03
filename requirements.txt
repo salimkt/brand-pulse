@@ -10,3 +10,6 @@ python-multipart==0.0.34
 playwright==1.65.3
 pytest==9.2.0
 pypdf==7.2.0
+psycopg[binary,pool]==3.3.9
+psycopg-pool==3.3.3
+langgraph-checkpoint-postgres==3.2.1

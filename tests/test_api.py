@@ -4,6 +4,7 @@ from app.api import app
 
 ROOT = __import__("pathlib").Path(__file__).resolve().parent.parent
 c = TestClient(app)
+c.__enter__()  # run the lifespan: opens the (in-memory) history store
 H = {"X-Client-Id": "test-device"}
 
 
@@ -22,7 +23,8 @@ def test_browser_endpoints_require_a_client_key():
 def test_chat_needs_llm_key_for_gemini_but_offline_works():
     r = c.post("/api/chat", json={"message": "hi", "provider": "gemini"})
     assert r.status_code == 400
-    r = c.post("/api/chat", json={"message": "hi", "provider": "offline"})
+    assert c.post("/api/chat", json={"message": "hi", "provider": "offline"}).status_code == 400  # no workspace
+    r = c.post("/api/chat", headers=H, json={"message": "hi", "provider": "offline"})
     assert r.status_code == 200 and r.json()["mode"] == "offline"
 
 
@@ -55,8 +57,32 @@ def test_files_upload_list_delete_scoped():
     assert c.delete("/api/files/cv.txt", headers=H).json() == {"deleted": True}
 
 
-def test_keys_are_never_written_to_disk(runtime_dir):
-    c.post("/api/posts", headers={"X-BB-API-Key": "bb_live_SECRET123"}, json={"platform": "x", "text": "hi"})
-    for f in runtime_dir.rglob("*"):
-        if f.is_file():
-            assert "SECRET123" not in f.read_text()
+def test_keys_are_never_stored():
+    import json
+    from app import api as api_mod
+
+    h = {"X-BB-API-Key": "bb_live_SECRET123", "X-LLM-API-Key": "AIzaSECRET456"}
+    c.post("/api/posts", headers=h, json={"platform": "x", "text": "hi"})
+    c.post("/api/chat", headers=h, json={"message": "hello", "provider": "offline"})
+    st = api_mod.pool.store
+    dump = json.dumps([st.contexts, st.messages, st.reports, st.posts], default=str)
+    assert "SECRET123" not in dump and "SECRET456" not in dump
+
+
+def test_chat_history_is_saved_and_listed():
+    c.post("/api/chat", headers=H, json={"message": "open example.org please", "provider": "offline", "thread_id": "h1"})
+    threads = c.get("/api/history/threads", headers=H).json()
+    t = next(t for t in threads if t["thread_id"] == "h1")
+    assert t["messages"] == 2 and t["title"].startswith("open example.org")
+    msgs = c.get("/api/history/threads/h1", headers=H).json()
+    assert [m["role"] for m in msgs] == ["user", "agent"]
+    assert c.get("/api/history/threads", headers={"X-Client-Id": "other"}).json() == []
+    assert c.delete("/api/history/threads/h1", headers=H).json()["deleted"] == 2
+    assert c.get("/api/history/threads/h1", headers=H).json() == []
+
+
+def test_history_workspace_matches_chat_even_with_server_browser_key(monkeypatch):
+    monkeypatch.setenv("BROWSERBASE_API_KEY", "bb_server_fallback")
+    h = {"X-Client-Id": "phone-42"}
+    c.post("/api/chat", headers=h, json={"message": "news Figma", "provider": "offline", "thread_id": "w1"})
+    assert any(t["thread_id"] == "w1" for t in c.get("/api/history/threads", headers=h).json())

@@ -1,0 +1,1 @@
+pgserver==0.1.4  # optional: embedded Postgres for local tests

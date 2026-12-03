@@ -1,6 +1,7 @@
 # Render Blueprint: free-tier API. The browser runs at Browserbase, so no Chromium
 # is installed here and 512 MB is enough. The server holds no API keys: each
-# phone sends its own Browserbase / Gemini keys as request headers.
+# phone sends its own Browserbase / Gemini keys as request headers. The only
+# server secret is DATABASE_URL (history), entered in the Render dashboard.
 services:
   - type: web
     name: brand-pulse-api
@@ -15,5 +16,5 @@ services:
         value: 3.12.8
       - key: CORS_ORIGINS
         value: https://salimkt.github.io
-      - key: RUNTIME_DIR
-        value: /tmp/brand-pulse
+      - key: DATABASE_URL      # history DB (e.g. Neon free). Set in the dashboard, never in git.
+        sync: false

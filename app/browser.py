@@ -8,25 +8,22 @@ in an iframe, so a person can watch, take over, or sign in to a site.
 Bring-your-own-key: the client sends its Browserbase API key in the
 X-BB-API-Key header (kept in the browser's sessionStorage). The server keeps
 the key only in memory while a session is live and never writes it anywhere;
-on disk it stores only a SHA-256 fingerprint mapped to the Browserbase context
-id, so sign-ins (cookies + local storage) survive between sessions.
+the history store keeps only a SHA-256 fingerprint mapped to the Browserbase
+context id, so sign-ins (cookies + local storage) survive between sessions.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import os
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from urllib.parse import parse_qs, quote_plus, urlparse
 
 import httpx
 
 BB_API = "https://api.browserbase.com/v1"
-RUNTIME_DIR = Path(os.getenv("RUNTIME_DIR", Path(__file__).resolve().parent.parent / "data" / "runtime"))
 MAX_TEXT = 6000
 
 
@@ -79,16 +76,6 @@ class Browserbase:
     async def release(self, session_id: str) -> None:
         await self._req("POST", f"/sessions/{session_id}",
                         json={"projectId": await self.project_id(), "status": "REQUEST_RELEASE"})
-
-
-def _load_contexts() -> dict:
-    f = RUNTIME_DIR / "contexts.json"
-    return json.loads(f.read_text()) if f.exists() else {}
-
-
-def _save_contexts(data: dict) -> None:
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    (RUNTIME_DIR / "contexts.json").write_text(json.dumps(data, indent=2))
 
 
 @dataclass
@@ -231,8 +218,11 @@ def resolve_key(header_key: str | None) -> str:
 class BrowserPool:
     """At most one live browser per Browserbase key (free plans allow few)."""
 
-    def __init__(self, client_factory=Browserbase):
+    def __init__(self, client_factory=Browserbase, store=None):
+        from .db import MemoryStore
+
         self.client_factory = client_factory
+        self.store = store or MemoryStore()
         self.sessions: dict[str, LiveBrowser] = {}  # workspace fingerprint -> browser
 
     async def get_or_start(self, api_key: str) -> LiveBrowser:
@@ -241,16 +231,16 @@ class BrowserPool:
         if lb:
             return lb
         bb = self.client_factory(api_key)
-        contexts = _load_contexts()
-        if ws not in contexts:
-            contexts[ws] = await bb.create_context()
-            _save_contexts(contexts)
+        ctx_id = await self.store.get_context(ws)
+        if not ctx_id:
+            ctx_id = await bb.create_context()
+            await self.store.set_context(ws, ctx_id)
         try:
-            created = await bb.create_session(contexts[ws])
+            created = await bb.create_session(ctx_id)
         except BrowserError:  # stale context (e.g. deleted in dashboard): make a fresh one
-            contexts[ws] = await bb.create_context()
-            _save_contexts(contexts)
-            created = await bb.create_session(contexts[ws])
+            ctx_id = await bb.create_context()
+            await self.store.set_context(ws, ctx_id)
+            created = await bb.create_session(ctx_id)
         from playwright.async_api import async_playwright
 
         pw = await async_playwright().start()
